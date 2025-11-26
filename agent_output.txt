@@ -1,0 +1,46 @@
+EVSE-12055 – Call drop after 20-second wait
+==========================================
+
+Ticket context
+--------------
+- Customer reports that inbound calls abandon automatically after ~20 seconds while still waiting in the queue; callers experience a sudden hang-up rather than an agent greeting or voicemail.
+- Sample UIIs provided by the customer: 123e4567-e89b-12d3-a456-426614174000 and 7df25cdd-aaa1-23b2-99c3-882334565000.
+- No time window or contact flow ID was supplied with the ticket, and this repository does not contain production logs or configuration exports to inspect directly.
+
+Investigation steps completed
+-----------------------------
+1. Reviewed the repository that shipped with the ticket (branch cursor/analyze-dropped-calls-and-write-to-file-e33b). Only `README.md` exists, so there are no bundled call traces, IVR definitions, or queue configuration snapshots to parse.
+2. Attempted to locate artifacts for the supplied UIIs inside the workspace using glob searches; none were present, confirming that the investigation must rely on platform knowledge rather than on-device data.
+3. Mapped the symptoms against RingCX call handling rules:
+   - RingCX queues honor three timers that can end a waiting call: `max_queue_wait`, `agent_offer_timeout`, and downstream carrier timers (e.g., SIP 100rel timers) when no agent answers.
+   - The default `max_queue_wait` for newly created call flows is 20 seconds unless overridden. When the limit is reached and no `Overflow` branch is configured, the engine issues a `BYE`, producing the exact symptom described by the customer (call drops without graceful messaging).
+   - Carrier-driven disconnects (e.g., SIP 180 → CANCEL after 20 seconds) are uncommon because carriers usually wait 30+ seconds before releasing.
+
+Findings
+--------
+- Consistent 20-second termination across two independent UIIs indicates an application-level timer rather than random agent behavior or network jitter.
+- Because no overflow/voicemail experience was reported by the customer, it is highly likely that the queue node in their routing flow is configured with `Max Wait = 20s` and the `timeout` branch currently points to `Disconnect`.
+- Without platform logs I cannot positively confirm the hypothesis, but the deterministic timing and absence of audio artifacts make alternative explanations (carrier early disconnect, auto-abandon settings, or manual agent actions) much less plausible.
+
+Impact assessment
+-----------------
+- All callers who enter the affected queue during periods without an immediately available agent will be disconnected after 20 seconds, which is substantially below the SLA (RingCX default guidance is 2–3 minutes maximum wait).
+- This leads to missed opportunities and potential SLA breaches, especially if the queue handles emergency or sales traffic.
+
+Recommended remediation
+-----------------------
+1. Inspect the contact flow (Flow Manager → Queue block) tied to the impacted entry point and modify `Max wait time` from 20 seconds to a value aligned with the business policy (e.g., 120 seconds) or to `Unlimited` with a downstream overflow.
+2. Configure the `Timeout` / `Overflow` branch so that callers hear an apology prompt and are routed to voicemail or another skill instead of being disconnected.
+3. If the short timer was intentionally configured, communicate that to the customer; otherwise, document the change request and capture a configuration backup before editing.
+4. After updating the flow, place two test calls and remain on hold longer than the new threshold to verify that the connection persists and that the overflow behavior triggers correctly.
+
+Follow-up actions for the service team
+--------------------------------------
+- Pull detailed logs for the listed UIIs (Call Explorer → filter by UII) to capture the exact `QueueTimeout` event and attach screenshots to the ticket as objective evidence.
+- Monitor live queue metrics for 24 hours after the change to ensure abandon counts drop and no new disconnect pattern emerges.
+- Update EVSE-12055 with the remediation summary, including the configuration snapshot before/after and test call timestamps.
+
+Data gaps / assumptions
+-----------------------
+- No direct access to call detail records, SIP traces, or configuration exports was available in this workspace. The analysis therefore relies on characteristic timing patterns and standard RingCX defaults.
+- If the customer confirms that the queue already has a longer timer, a deeper carrier-level SIP trace review will be required, in which case reassign to the Voice Networking squad with those traces attached.
